@@ -1,0 +1,1 @@
+"""LedgerLens document processing application."""
