@@ -47,9 +47,9 @@ Technology choices that differ from the suggested stack (SQLite rather than Post
 
 ## Security and deployment
 
-Uploads use a format allowlist, signature checks, application-generated storage IDs and private storage outside the static directory. The app applies request and ZIP expansion limits, same-origin mutation checks, parameterized SQL and strict browser response headers. A separate subprocess handles document parsing with a wall-clock timeout. A subprocess shares the service account's privileges. For real financial documents, use a managed deployment with a restricted account, encrypted storage, backups, and network controls. See [deployment](docs/DEPLOYMENT.md).
+Uploads use a format allowlist, signature checks, application-generated storage IDs and private storage outside the static directory. The app applies request and ZIP expansion limits, same-origin mutation checks, parameterized SQL and strict browser response headers. A separate subprocess handles document parsing and is stopped when it makes no progress within the configured limit. A subprocess shares the service account's privileges. For real financial documents, use a managed deployment with a restricted account, encrypted storage, backups, and network controls. See [deployment](docs/DEPLOYMENT.md).
 
-This is a single-workspace application. SQLite and one job worker are appropriate for the assessment and a small review team. A multi-tenant rollout would require authentication and authorization per tenant, audit retention, a separate restricted job service, and measured performance at target workload. The included benchmark covers a 1,000-page text PDF using a synthetic document.
+This is a single-workspace application. SQLite and one job worker are appropriate for the assessment and a small review team. A multi-tenant rollout would require authentication and authorization per tenant, audit retention, a separate restricted job service, and measured performance at target workload. The included benchmarks cover a synthetic 1,000-page text PDF and a 10-page scanned PDF for OCR throughput.
 
 ## Verification
 
