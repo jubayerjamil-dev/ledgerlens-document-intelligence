@@ -110,7 +110,7 @@ def create_app(data_root=None):
         status = request.args.get("status", "")
         mode = request.args.get("mode", "keyword")
         offset = request.args.get("offset", "0")
-        if len(query) > 160 or status and status not in STATUSES or mode not in ("keyword", "semantic"):
+        if len(query) > 160 or status and status not in (*STATUSES, "active") or mode not in ("keyword", "semantic"):
             abort(400)
         if not re.fullmatch(r"[0-9]{1,6}", offset):
             abort(400)
@@ -175,6 +175,21 @@ def create_app(data_root=None):
         if result is None:
             abort(404)
         return result
+
+    @app.get("/api/documents/<doc_id>/export")
+    def export(doc_id):
+        result = store.detail(document_id(doc_id))
+        if result is None:
+            abort(404)
+        body = {
+            "document": {key: result[key] for key in ("id", "name", "status", "created", "updated", "duration_ms", "error")},
+            "issues": result["issues"],
+            "invoices": [{"source": record["source"], "method": record["method"], "version": record["version"],
+                          **record["invoice"], "validation": record["issues"],
+                          "matches": record["matches"]} for record in result["records"]],
+        }
+        filename = f"ledgerlens-{result['id'][:12]}.json"
+        return jsonify(body), 200, {"Content-Disposition": f'attachment; filename="{filename}"'}
 
     @app.post("/api/documents/<doc_id>/retry")
     def retry(doc_id):

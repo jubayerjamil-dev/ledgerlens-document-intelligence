@@ -11,6 +11,7 @@ import './style.css';
 
 const ACCEPT = '.pdf,.jpg,.jpeg,.png,.tiff,.tif,.xlsx,.xls,.csv';
 const INITIAL = { documents: [], counts: {}, total: 0 };
+const ACTIVE_LABEL = 'Queued or processing';
 const VIEWS = [
   { id: '', label: 'All documents', icon: Layers3 },
   { id: 'review', label: 'Needs review', icon: FileSearch },
@@ -113,11 +114,11 @@ function App() {
   const pages = Math.max(1, Math.ceil(result.total / 25));
   const cards = [
     { label: 'Total documents', value: total, icon: Files, tone: 'blue', hint: 'In this workspace', filter: '' },
-    { label: 'Processing', value: active, icon: Activity, tone: 'mint', hint: `${counts.queued ?? 0} waiting in queue`, filter: 'processing' },
+    { label: 'Processing', value: active, icon: Activity, tone: 'mint', hint: `${counts.queued ?? 0} waiting in queue`, filter: 'active' },
     { label: 'Needs review', value: counts.review ?? 0, icon: FileSearch, tone: 'amber', hint: 'Validation or duplicate flags', filter: 'review' },
     { label: 'Ready', value: counts.ready ?? 0, icon: FileCheck2, tone: 'violet', hint: 'Passed validation', filter: 'ready' },
   ];
-  const filterLabel = VIEWS.find((view) => view.id === status)?.label ?? statuses[status]?.label;
+  const filterLabel = VIEWS.find((view) => view.id === status)?.label ?? (status === 'active' ? ACTIVE_LABEL : statuses[status]?.label);
 
   return (
     <div className="shell">
@@ -190,7 +191,7 @@ function App() {
             </div>
             <div className="library-filter"><span>{filterLabel || 'All documents'}{query && <> · Results for “{query}”</>}</span>
               <div className="select-wrap"><select aria-label="Filter by status" value={status} onChange={(event) => filter(event.target.value)}>
-                <option value="">All statuses</option>{Object.entries(statuses).map(([value, data]) => <option key={value} value={value}>{data.label}</option>)}
+                <option value="">All statuses</option><option value="active">{ACTIVE_LABEL}</option>{Object.entries(statuses).map(([value, data]) => <option key={value} value={value}>{data.label}</option>)}
               </select><ChevronDown size={13} /></div>
             </div>
             {error ? <div className="empty-state" role="alert"><CircleAlert size={26} /><h3>Documents unavailable</h3><p>{error}</p><button className="button secondary" onClick={refresh}>Try again</button></div>
@@ -200,11 +201,15 @@ function App() {
                 <p>{query || status ? 'Try another search or clear the filters.' : 'Upload an invoice or spreadsheet to start extracting information.'}</p>
                 {(query || status) && <button type="button" className="button secondary" onClick={() => { filter(''); setSearch(''); setQuery(''); }}>Clear filters</button>}
               </div>
-              : <div className="table-wrap"><table><thead><tr><th scope="col">File name</th><th scope="col">Status</th><th scope="col">Records</th><th scope="col">Uploaded</th><th scope="col"><span className="sr-only">Open</span></th></tr></thead>
+              : <div className="table-wrap"><table><thead><tr><th scope="col">File name</th><th scope="col">Status</th><th scope="col">First invoice</th><th scope="col">Records</th><th scope="col">Uploaded</th><th scope="col"><span className="sr-only">Open</span></th></tr></thead>
                 <tbody>{result.documents.map((doc) => {
                   const spreadsheet = ['.xls', '.xlsx', '.csv'].includes(doc.extension);
                   return <tr key={doc.id}><th scope="row"><button type="button" className="file-button" onClick={() => setSelected(doc.id)}><span className={`file-icon ${spreadsheet ? 'mint' : 'blue'}`}>{spreadsheet ? <FileSpreadsheet size={18} /> : <FileText size={18} />}</span><span><strong>{doc.name}</strong><small>{doc.extension.slice(1).toUpperCase()} · {bytes(doc.size)}</small></span></button></th>
-                    <td><span className={`badge ${doc.status}`}><i />{statuses[doc.status].label}</span></td><td>{doc.record_count || '—'}</td><td><time dateTime={doc.created}>{dateText(doc.created)}</time></td>
+                    <td><span className={`badge ${doc.status}`}><i />{statuses[doc.status].label}</span>
+                      {doc.status === 'processing' && doc.progress_total > 1 && <small className="cell-note">Page {doc.progress_done} of {doc.progress_total}</small>}
+                      {doc.issue_count > 0 && <small className="cell-note">{doc.issue_count} validation {doc.issue_count === 1 ? 'flag' : 'flags'}</small>}</td>
+                    <td className="invoice-cell">{doc.number || doc.total ? <><strong>{doc.number || 'No number'}</strong><small>{[doc.supplier, doc.total && `${doc.total} ${doc.currency || ''}`.trim()].filter(Boolean).join(' · ')}</small></> : '—'}</td>
+                    <td>{doc.record_count || '—'}</td><td><time dateTime={doc.created}>{dateText(doc.created)}</time></td>
                     <td><button type="button" className="icon-button row-open" aria-label={`Open ${doc.name}`} onClick={() => setSelected(doc.id)}><ArrowUpRight size={17} /></button></td></tr>;
                 })}</tbody></table></div>}
             {pages > 1 && <div className="pagination"><button className="button secondary" disabled={page <= 1} onClick={() => setOffset(offset - 25)}><ArrowLeft size={15} /> Previous</button><span>Page {page} of {pages}</span><button className="button secondary" disabled={page >= pages} onClick={() => setOffset(offset + 25)}>Next <ArrowRight size={15} /></button></div>}

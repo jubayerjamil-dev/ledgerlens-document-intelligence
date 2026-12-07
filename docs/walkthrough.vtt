@@ -1,22 +1,22 @@
 WEBVTT
 
-00:00:00.000 --> 00:00:03.000
+00:00:00.000 --> 00:00:03.300
 LedgerLens document workspace
 
-00:00:03.000 --> 00:00:07.200
-Upload an invoice PDF, a register, a spreadsheet, a scan, and a damaged PDF together.
+00:00:03.300 --> 00:00:15.000
+Upload six synthetic documents together. The dashboard tracks their queue and status.
 
-00:00:07.200 --> 00:00:12.300
-The register flags a total mismatch and shows the corresponding PDF record.
+00:00:26.000 --> 00:00:35.000
+The scanned PDF reports page progress as the worker reads it.
 
-00:00:12.300 --> 00:00:17.500
-Correct the total to 110.00 and save. The compared fields now agree.
+00:00:36.000 --> 00:00:45.000
+Review the flagged total and the matching PDF. Correct the total to 110.00.
 
-00:00:17.500 --> 00:00:22.500
-The document history records the correction.
+00:00:45.000 --> 00:00:52.000
+Export the corrected invoice JSON and check the audit history.
 
-00:00:22.500 --> 00:00:27.500
-Search by invoice number to find matching documents.
+00:00:52.000 --> 00:01:01.000
+Search for the invoice number, then use related-concept search.
 
-00:00:27.500 --> 00:00:33.280
+00:01:01.000 --> 00:01:10.520
 Open the failed document and retry it from the workspace.

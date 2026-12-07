@@ -10,7 +10,9 @@ CREATE TABLE IF NOT EXISTS documents (
     created TEXT NOT NULL,
     updated TEXT NOT NULL,
     duration_ms INTEGER,
-    text TEXT NOT NULL DEFAULT ''
+    text TEXT NOT NULL DEFAULT '',
+    progress_done INTEGER,
+    progress_total INTEGER
 );
 CREATE INDEX IF NOT EXISTS documents_status_created ON documents(status, created);
 CREATE INDEX IF NOT EXISTS documents_sha256 ON documents(sha256);

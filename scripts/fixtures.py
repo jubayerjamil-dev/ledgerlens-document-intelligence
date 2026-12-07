@@ -34,13 +34,23 @@ def lines(data):
             *("Item: " + " | ".join(str(value) for value in item.values()) for item in data["line_items"])]
 
 
-def digital_pdf(path, invoices, pages=None):
+def varied_lines(data):
+    """A second layout: unlabeled title, label on its own line, symbols, a tax rate and a header row."""
+    item = data["line_items"][0]
+    return ["INVOICE", f"Invoice No. {data['number']}", "Issue date: 17-Mar-2026", f"From: {data['supplier']}",
+            "Bill To:", data["customer"], "Description | Qty | Unit price | Amount",
+            f"{item['description']} | {item['quantity']} | ${item['unit_price']} | ${item['amount']}",
+            f"Subtotal: ${data['subtotal']}", f"VAT (10%): ${data['tax']}",
+            f"Total Amount Due: {data['currency']} {data['total']}"]
+
+
+def digital_pdf(path, invoices, pages=None, layout=None):
     pdf = Canvas(str(path), invariant=True)
     for data in invoices:
         block = pdf.beginText(60, 760)
         block.setFont("Helvetica", 16)
         block.setLeading(24)
-        for line in lines(data):
+        for line in (layout or lines)(data):
             block.textLine(line)
         pdf.drawText(block)
         pdf.showPage()
@@ -51,13 +61,27 @@ def digital_pdf(path, invoices, pages=None):
     pdf.save()
 
 
-def image_for(data, low_quality=False):
+def image_for(data, low_quality=False, size=31):
     font_location = next((path for path in FONT_PATHS if Path(path).is_file()), None)
-    font = ImageFont.truetype(font_location, 31) if font_location else ImageFont.load_default(size=31)
-    image = Image.new("RGB", (1000, 640), "#e4e4e4" if low_quality else "white")
+    font = ImageFont.truetype(font_location, size) if font_location else ImageFont.load_default(size=size)
+    scale = size / 31
+    image = Image.new("RGB", (round(1000 * scale), round(640 * scale)), "#e4e4e4" if low_quality else "white")
     draw = ImageDraw.Draw(image)
     for index, line in enumerate(lines(data)):
-        draw.text((54, 43 + index * 52), line, fill="#292929" if low_quality else "#191919", font=font)
+        draw.text((round(54 * scale), round((43 + index * 52) * scale)), line,
+                  fill="#292929" if low_quality else "#191919", font=font)
+    return image
+
+
+def degraded_scan(data):
+    """Small text, a slight skew and deterministic speckle noise, saved later as a low-quality JPEG."""
+    image = image_for(data, low_quality=True, size=21).rotate(1.5, expand=True, fillcolor="#e4e4e4")
+    pixels = image.load()
+    seed = 7
+    for _ in range(image.width * image.height // 40):
+        seed = (seed * 1103515245 + 12345) % 2**31
+        x, y = seed % image.width, (seed // image.width) % image.height
+        pixels[x, y] = (90, 90, 90) if seed % 3 else (250, 250, 250)
     return image
 
 
@@ -110,6 +134,23 @@ def make(root, long_pdf=False, formats=True):
         pdf.showPage()
     pdf.save()
     cases.append(Case(scan_pdf, [invoice(110), invoice(111)]))
+    varied = root / "Varied-layout.pdf"
+    digital_pdf(varied, [invoice(120)], layout=varied_lines)
+    cases.append(Case(varied, [invoice(120)]))
+    degraded = root / "Degraded-scan-121.jpg"
+    degraded_scan(invoice(121)).save(degraded, quality=35)
+    cases.append(Case(degraded, [invoice(121)]))
+    register = root / "Multi-row-register.csv"
+    grouped = invoice(130)
+    grouped["line_items"] = [{"description": "Laptop stand", "quantity": "1", "unit_price": "60.00", "amount": "60.00"},
+                             {"description": "Cable kit", "quantity": "2", "unit_price": "20.00", "amount": "40.00"}]
+    with register.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(FIELD_HEADERS + ITEM_HEADERS)
+        writer.writerow([grouped[key] for key in list(grouped)[:8]] + list(grouped["line_items"][0].values()))
+        writer.writerow([""] * 8 + list(grouped["line_items"][1].values()))
+        writer.writerow(["Total", "", "", "", "100.00", "10.00", "110.00", "", "", "", "", ""])
+    cases.append(Case(register, [grouped]))
     corrupt = root / "Unreadable.pdf"
     corrupt.write_bytes(b"%PDF-1.7\nCorrupted synthetic PDF fixture\n")
     cases.append(Case(corrupt, [], True))

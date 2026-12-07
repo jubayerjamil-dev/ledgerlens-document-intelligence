@@ -6,23 +6,29 @@ import unicodedata
 
 LABELS = {
     "number": r"invoice\s*(?:number|no\.?|#|id)",
-    "date": r"(?:invoice\s+)?date",
+    "date": r"(?:invoice\s*)?date(?:\s+of\s+issue)?|issue\s+date",
     "supplier": r"supplier|vendor|seller|from",
-    "customer": r"customer|bill\s+to|buyer|client",
-    "subtotal": r"sub[ -]?total|net amount",
-    "tax": r"tax(?:\s+(?:total|amount))?|vat|gst",
-    "total": r"(?:grand\s+|invoice\s+)?total|amount due",
+    "customer": r"customer|bill(?:ed)?\s*to|buyer|client",
+    "subtotal": r"sub[ -]?total|net\s*amount",
+    "tax": r"(?:total\s+)?(?:tax|vat|gst)(?:\s*\(?\d{1,2}(?:\.\d+)?\s*%\)?)?(?:\s+(?:total|amount))?",
+    "total": r"(?:grand\s+|invoice\s+)?total(?:\s+amount)?(?:\s+due)?|(?:amount|balance)\s+due",
     "currency": r"currency",
 }
 MONEY = ("subtotal", "tax", "total")
 IDENTITY = ("number", "date", "supplier", "customer")
 ITEM_KEYS = ("description", "quantity", "unit_price", "amount")
+CURRENCIES = r"USD|EUR|GBP|BDT|CAD|AUD|INR|JPY|CHF|SGD|AED|CNY"
+# Free-text parties need an explicit separator: "From the desk of ..." is not a supplier.
+STRICT_LABELS = {"supplier", "customer"}
 
 
 def amount(value):
     if value is None or isinstance(value, bool):
         return None
-    value = re.sub(r"\b(?:USD|EUR|GBP|BDT|CAD|AUD|INR|JPY|CHF|SGD|AED|CNY)\b", "", str(value), flags=re.I)
+    if isinstance(value, float):
+        # Spreadsheet formulas produce binary artifacts such as 121.00000000000001.
+        value = format(value, ".15g") if value == value and abs(value) != float("inf") else ""
+    value = re.sub(rf"(?<![A-Za-z])(?:{CURRENCIES})(?![A-Za-z])", "", str(value), flags=re.I)
     value = value.strip().strip("$€£৳₹¥").strip()
     value = re.sub(r"^\((.+)\)$", r"-\1", value)
     if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?", value):
@@ -41,13 +47,17 @@ def clean(value, limit=200):
 def normalize_date(value):
     if isinstance(value, (date, datetime)):
         return value.strftime("%Y-%m-%d")
-    value = str(value or "").strip()
-    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
+    value = " ".join(str(value or "").split()).rstrip(".")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?", value):
+        value = value[:10]
+    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%B-%Y",
+                    "%d %b, %Y", "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
         try:
             return datetime.strptime(value, pattern).date().isoformat()
         except ValueError:
             continue
-    match = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", value)
+    # Numeric day/month order is only accepted when one part cannot be a month.
+    match = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", value)
     if match:
         first, second, year = map(int, match.groups())
         if first > 12 or second > 12:
@@ -79,28 +89,60 @@ def field_name(label):
     return next((key for key, pattern in LABELS.items() if re.fullmatch(pattern, label, re.I)), None)
 
 
+def usable(key, value):
+    """Keep scanning when a labeled line does not hold a value of the expected kind."""
+    if key in MONEY:
+        return amount(value) is not None
+    if key == "date":
+        return normalize_date(value) is not None
+    if key == "currency":
+        return re.fullmatch(r"[A-Za-z]{3}", value.strip()) is not None
+    return bool(re.search(r"[^\W_]", value))
+
+
+def label_match(line):
+    for key, pattern in LABELS.items():
+        separator = r"\s*[:#=]\s*" if key in STRICT_LABELS else r"(?:\s*[:#=]\s*|\s+)"
+        match = re.match(r"^(?:" + pattern + r")" + separator + r"(\S.*)$", line, re.I)
+        if match:
+            return key, match[1].strip()
+        if key in STRICT_LABELS and re.fullmatch(r"(?:" + pattern + r")\s*:", line, re.I):
+            return key, None
+    return None, None
+
+
 def from_text(content):
     raw = {}
     items = []
+    pending = None
+    codes = set()
     for line in content.splitlines():
         line = line.strip().replace("：", ":")
+        if not line:
+            continue
+        codes.update(code.upper() for code in re.findall(rf"(?<![A-Za-z])({CURRENCIES})(?![A-Za-z])", line))
         item = re.match(r"^(?:item|line item)\s*[:|]\s*(.+)$", line, re.I)
-        columns = (item[1] if item else line).split("|")
+        columns = [column.strip() for column in (item[1] if item else line).split("|")]
         if len(columns) == 4 and (item or all(amount(value) is not None for value in columns[1:])):
             items.append(dict(zip(ITEM_KEYS, columns)))
+            pending = None
             continue
-        for key, pattern in LABELS.items():
-            match = re.match(r"^(?:" + pattern + r")(?:\s*[:#=]\s*|\s+)(\S.*)$", line, re.I)
-            if not match:
-                continue
-            value = match[1].strip()
-            if key in MONEY and not raw.get("currency"):
-                code = re.search(r"\b(USD|EUR|GBP|BDT|CAD|AUD|INR|JPY|CHF|SGD|AED|CNY)\b", value, re.I)
-                if code:
-                    raw["currency"] = code[1]
-            if key not in raw:
-                raw[key] = value
-            break
+        key, value = label_match(line)
+        if key is None and pending:
+            # "Bill to:" on its own line names the party on the following line.
+            key, value, pending = pending, line, None
+        elif key is not None:
+            pending = key if value is None and key not in raw else None
+        if key is None or value is None or key in raw or not usable(key, value):
+            continue
+        if key in MONEY and not raw.get("currency"):
+            code = re.search(rf"(?<![A-Za-z])({CURRENCIES})(?![A-Za-z])", value, re.I)
+            if code:
+                raw["currency"] = code[1]
+        raw[key] = value
+    if not raw.get("currency") and len(codes) == 1:
+        # A single explicit ISO code in the document is evidence; several codes stay ambiguous.
+        raw["currency"] = codes.pop()
     return normalize({**raw, "line_items": items})
 
 

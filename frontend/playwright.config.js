@@ -19,8 +19,13 @@ export default defineConfig({
     command: `"${python}" -m app --port 8019`,
     cwd: root,
     port: 8019,
-    env: { LEDGER_DATA_DIR: join(root, 'workspace', process.env.LEDGER_RECORD === '1' ? 'walkthrough-run' : 'browser-tests'),
-      LEDGER_JOB_TIMEOUT: '40' },
+    env: {
+      LEDGER_DATA_DIR: join(root, 'workspace', process.env.LEDGER_RECORD === '1' ? `walkthrough-run-${Date.now()}` : 'browser-tests'),
+      LEDGER_JOB_TIMEOUT: '40',
+      LEDGER_EMBEDDING_CACHE: join(root, 'workspace', 'models'),
+      LEDGER_GEMINI_KEY: '',
+      LEDGER_GEMINI_MODEL: '',
+    },
     reuseExistingServer: false,
   },
 });

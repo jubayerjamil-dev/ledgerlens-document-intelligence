@@ -1,17 +1,20 @@
 """Read untrusted files in the worker subprocess and return structured records."""
+from concurrent.futures import ProcessPoolExecutor
 import csv
 from contextlib import closing
+from decimal import Decimal
 import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from time import perf_counter
 from urllib.request import Request, urlopen
 import warnings
 import zipfile
 
-from .invoices import ITEM_KEYS, LABELS, field_name, from_text, key_for, normalize
+from .invoices import CURRENCIES, ITEM_KEYS, LABELS, MONEY, amount, field_name, from_text, key_for, normalize, normalize_date
 
 
 MAX_PAGES = 1200
@@ -50,13 +53,56 @@ def check_signature(ext, header):
         raise DocumentError("This CSV appears to contain binary data.")
 
 
+def ocr_workers():
+    """Opt-in parallel OCR processes for scanned PDFs. Each process runs two ONNX threads.
+
+    The default is serial: on a measured 4-core laptop, extra processes did not improve throughput.
+    """
+    configured = os.environ.get("LEDGER_OCR_WORKERS", "")
+    return max(1, min(16, int(configured))) if re.fullmatch(r"[0-9]{1,2}", configured) else 1
+
+
+class Progress:
+    """Report processed pages to the worker through a small file, at most twice a second."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.written = 0.0
+
+    def __call__(self, done, total, force=False):
+        if self.path is None or (not force and perf_counter() - self.written < 0.5):
+            return
+        self.written = perf_counter()
+        temporary = self.path.with_suffix(".tmp")
+        try:
+            temporary.write_text(f"{done} {total}", encoding="ascii")
+            os.replace(temporary, self.path)
+        except OSError:
+            pass  # Progress is advisory; the worker may be reading the file.
+
+
+_PROCESS_READER = None
+
+
+def ocr_pdf_pages(path, indices):
+    """Render and OCR PDF pages inside a pool process, reusing one OCR engine per process."""
+    import pypdfium2 as pdfium
+
+    global _PROCESS_READER
+    if _PROCESS_READER is None:
+        _PROCESS_READER = Reader()
+    with pdfium.PdfDocument(path) as document:
+        return [_PROCESS_READER.ocr_page(document, index) for index in indices]
+
+
 class Reader:
-    def __init__(self):
+    def __init__(self, progress=None):
         self.engine = None
+        self.progress = progress or Progress()
 
     def ocr(self, image):
         import numpy as np
-        from PIL import ImageOps
+        from PIL import Image, ImageOps
         from rapidocr_onnxruntime import RapidOCR
 
         if image.width * image.height > MAX_PIXELS:
@@ -64,7 +110,13 @@ class Reader:
         if self.engine is None:
             self.engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
         image = ImageOps.exif_transpose(image)
-        image.thumbnail((2200, 2200))
+        longest = max(image.size)
+        if 0 < longest < 1600:
+            # Small text loses word spacing in the recognizer; upscaling restores it.
+            factor = min(2.5, 1600 / longest)
+            image = image.resize((round(image.width * factor), round(image.height * factor)), Image.Resampling.LANCZOS)
+        else:
+            image.thumbnail((2200, 2200))
         image = ImageOps.autocontrast(ImageOps.grayscale(image)).convert("RGB")
         result, _ = self.engine(np.asarray(image))
         fragments = []
@@ -79,9 +131,21 @@ class Reader:
             lines[-1][1].append((x, text))
         return "\n".join(" ".join(text for _, text in sorted(line)) for _, line in lines)
 
+    def ocr_page(self, document, index):
+        with closing(document[index]) as page:
+            longest = max(page.get_size())
+            if longest <= 0:
+                raise DocumentError("A PDF page has invalid dimensions.")
+            bitmap = page.render(scale=min(3, 2200 / longest))
+            try:
+                return self.ocr(bitmap.to_pil())
+            finally:
+                bitmap.close()
+
     def pdf(self, path):
         import pypdfium2 as pdfium
 
+        pages, scans, size = [], [], 0
         with pdfium.PdfDocument(path) as document:
             if not 0 < len(document) <= MAX_PAGES:
                 raise DocumentError(f"PDFs must contain between 1 and {MAX_PAGES:,} pages.")
@@ -93,16 +157,35 @@ class Reader:
                     has_image = characters < 160 and next(
                         page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]), None
                     ) is not None
-                    if characters < 35 or has_image:
-                        longest = max(page.get_size())
-                        if longest <= 0:
-                            raise DocumentError("A PDF page has invalid dimensions.")
-                        bitmap = page.render(scale=min(3, 2200 / longest))
-                        try:
-                            content = self.ocr(bitmap.to_pil())
-                        finally:
-                            bitmap.close()
-                    yield content
+                if characters < 35 or has_image:
+                    scans.append(index)
+                size += len(content) + 1
+                if size > MAX_TEXT:
+                    raise DocumentError("Extracted document text exceeds the processing limit.")
+                pages.append(content)
+            total = len(pages)
+            done = total - len(scans)
+            self.progress(done, total, force=True)
+            workers = min(ocr_workers(), len(scans))
+            if workers < 2 or len(scans) < 3:
+                for index in scans:
+                    pages[index] = self.ocr_page(document, index)
+                    done += 1
+                    self.progress(done, total)
+        if scans and (workers >= 2 and len(scans) >= 3):
+            chunk = max(1, min(8, -(-len(scans) // (workers * 4))))
+            batches = [scans[start:start + chunk] for start in range(0, len(scans), chunk)]
+            pool = ProcessPoolExecutor(max_workers=workers)
+            try:
+                for batch, texts in zip(batches, pool.map(ocr_pdf_pages, [str(path)] * len(batches), batches)):
+                    for index, content in zip(batch, texts):
+                        pages[index] = content
+                    done += len(batch)
+                    self.progress(done, total)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        self.progress(total, total, force=True)
+        yield from pages
 
     def images(self, path):
         from PIL import Image, ImageSequence
@@ -111,10 +194,15 @@ class Reader:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(path, formats=["PNG", "JPEG", "TIFF"]) as image:
+                total = getattr(image, "n_frames", 1)
+                if total > MAX_PAGES:
+                    raise DocumentError("The image contains too many frames.")
                 for index, frame in enumerate(ImageSequence.Iterator(image)):
                     if index >= MAX_PAGES:
                         raise DocumentError("The image contains too many frames.")
-                    yield self.ocr(frame)
+                    text = self.ocr(frame)
+                    self.progress(index + 1, total, force=index + 1 == total)
+                    yield text
 
 
 def workbook_rows(path):
@@ -174,6 +262,7 @@ def sheet_content(path):
         header = None
         raw = {}
         groups = {}
+        last = None
         for row in rows:
             if len(row) > 128 and any(value not in (None, "") for value in row[128:]):
                 raise DocumentError("A spreadsheet row exceeds 128 columns.")
@@ -205,8 +294,20 @@ def sheet_content(path):
             data = dict(zip(header, row))
             invoice = normalize(data)
             identity = key_for(invoice)
-            group = groups.setdefault(identity if identity else (len(groups),), invoice)
             description = data.get("description") or data.get("line_item") or data.get("item")
+            if invoice["number"] and not invoice["supplier"] and field_name(invoice["number"]) in MONEY:
+                continue  # A "Total" label in the first column marks a register summary row.
+            if identity is None and not any(invoice[key] for key in ("number", "supplier", "customer")):
+                if not description:
+                    # Totals and notes rows stay searchable but are not invoices.
+                    continue
+                # A row with only line-item columns continues the invoice above it.
+                group = last if last is not None else groups.setdefault((len(groups),), invoice)
+            elif identity is None and invoice["number"]:
+                group = groups.setdefault(("number", invoice["number"].casefold()), invoice)
+            else:
+                group = groups.setdefault(identity if identity else (len(groups),), invoice)
+            last = group
             if description:
                 group["line_items"].append(normalize({"line_items": [{**data, "description": description}]})["line_items"][0])
             if len(groups) + len(records) > MAX_RECORDS or len(group["line_items"]) > 200:
@@ -244,16 +345,41 @@ def ai_extract(content, baseline):
         payload = json.loads(response.read(256_000))
     parts = payload["candidates"][0]["content"]["parts"]
     extracted = normalize(json.loads("".join(part.get("text", "") for part in parts if not part.get("thought"))))
-    source = " ".join(content.casefold().split())
+    supported = Evidence(content)
     for field, value in extracted.items():
         if field == "line_items":
             if not baseline[field]:
-                baseline[field] = [item for item in value if all(
-                    item[key] and " ".join(item[key].casefold().split()) in source for key in ITEM_KEYS
-                )]
-        elif baseline[field] is None and value and " ".join(value.casefold().split()) in source:
+                baseline[field] = [item for item in value if all(supported(key, item[key]) for key in ITEM_KEYS)]
+        elif baseline[field] is None and supported(field, value):
             baseline[field] = value
     return baseline
+
+
+class Evidence:
+    """Accept a model value only when the source text states it, allowing for normalization."""
+
+    NUMBER = re.compile(r"\(?-?[$€£৳₹¥]?\s?\d[\d,]*(?:\.\d+)?\)?")
+    DATE = re.compile(
+        r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}"
+        r"|\d{1,2}[ -][A-Za-z]{3,9},?[ -]\d{4}|[A-Za-z]{3,9}\.? \d{1,2},? \d{4}"
+    )
+
+    def __init__(self, content):
+        self.source = " ".join(content.casefold().split())
+        self.numbers = {Decimal(value) for value in map(amount, self.NUMBER.findall(content)) if value is not None}
+        self.dates = {value for value in map(normalize_date, self.DATE.findall(content)) if value}
+        self.codes = {code.upper() for code in re.findall(rf"(?<![A-Za-z])({CURRENCIES})(?![A-Za-z])", content, re.I)}
+
+    def __call__(self, field, value):
+        if not value:
+            return False
+        if field in MONEY or field in ITEM_KEYS[1:]:
+            return Decimal(value) in self.numbers
+        if field == "date":
+            return value in self.dates
+        if field == "currency":
+            return value in self.codes
+        return " ".join(value.casefold().split()) in self.source
 
 
 def scan_content(reader, path):
@@ -296,14 +422,14 @@ def scan_content(reader, path):
     return records, "\n".join(parts), warnings
 
 
-def process(path):
+def process(path, progress=None):
     with path.open("rb") as stream:
         check_signature(path.suffix, stream.read(512))
     if path.suffix in {".csv", ".xlsx", ".xls"}:
         records, text = sheet_content(path)
         notes = []
     else:
-        records, text, notes = scan_content(Reader(), path)
+        records, text, notes = scan_content(Reader(progress), path)
     if not text.strip():
         raise DocumentError("No readable text was found. Upload a clearer or unlocked document.")
     if not records:
@@ -313,7 +439,7 @@ def process(path):
 
 def main():
     try:
-        output = process(Path(sys.argv[1]))
+        output = process(Path(sys.argv[1]), Progress(sys.argv[3] if len(sys.argv) > 3 else None))
     except DocumentError as error:
         output = {"error": str(error)}
     except Exception:

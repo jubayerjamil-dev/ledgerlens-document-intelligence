@@ -61,6 +61,16 @@ def pairs(db, doc_id):
     """, (doc_id,)).fetchall()
 
 
+def item_summary(items):
+    """Line items compared across documents by count and exact decimal sum."""
+    if not items:
+        return None, None
+    amounts = [Decimal(item["amount"]) for item in items if item["amount"] is not None]
+    total = sum(amounts) if len(amounts) == len(items) else None
+    label = f"{len(items)} {'item' if len(items) == 1 else 'items'} · "
+    return (len(items), total), label + (format(total, "f") if total is not None else "incomplete amounts")
+
+
 def index_document(db, doc_id):
     doc = db.execute("SELECT name, text FROM documents WHERE id = ?", (doc_id,)).fetchone()
     invoices = db.execute("SELECT data FROM invoices WHERE document_id = ?", (doc_id,))
@@ -83,6 +93,11 @@ class Store:
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+            columns = {row[1] for row in db.execute("PRAGMA table_info(documents)")}
+            for column in ("progress_done", "progress_total"):
+                if column not in columns:  # Workspaces created before page progress existed.
+                    db.execute(f"ALTER TABLE documents ADD COLUMN {column} INTEGER")
+            db.commit()
         finally:
             db.close()
 
@@ -126,9 +141,15 @@ class Store:
         with self.connect(write=True) as db:
             row = db.execute("SELECT id, extension FROM documents WHERE status = 'queued' ORDER BY created, id LIMIT 1").fetchone()
             if row:
-                db.execute("UPDATE documents SET status = 'processing', updated = ? WHERE id = ?", (now(), row["id"]))
+                db.execute("""UPDATE documents SET status = 'processing', progress_done = NULL, progress_total = NULL,
+                              updated = ? WHERE id = ?""", (now(), row["id"]))
                 event(db, row["id"], "Processing started")
             return row
+
+    def progress(self, doc_id, done, total):
+        with self.connect(write=True) as db:
+            db.execute("""UPDATE documents SET progress_done = ?, progress_total = ?
+                          WHERE id = ? AND status = 'processing'""", (done, total, doc_id))
 
     def finish(self, doc_id, output, duration):
         error = output.get("error")
@@ -216,6 +237,7 @@ class Store:
             WITH vector_matches AS (SELECT key AS id, value AS score FROM json_each(?)),
             listed AS (
                 SELECT d.id, d.name, d.extension, d.size, d.created, d.updated, d.duration_ms, d.error,
+                d.progress_done, d.progress_total,
                 CASE WHEN d.status = 'ready' AND (
                     EXISTS (SELECT 1 FROM documents x WHERE x.sha256 = d.sha256 AND x.id != d.id) OR
                     EXISTS (SELECT 1 FROM invoices a JOIN invoices b
@@ -223,12 +245,17 @@ class Store:
                             WHERE a.document_id = d.id)
                 ) THEN 'review' ELSE d.status END AS status,
                 (SELECT count(*) FROM invoices WHERE document_id = d.id) AS record_count,
+                (SELECT coalesce(sum(json_array_length(issues)), 0) FROM invoices WHERE document_id = d.id) AS issue_count,
+                json_extract(f.data, '$.number') AS number, json_extract(f.data, '$.supplier') AS supplier,
+                json_extract(f.data, '$.total') AS total, json_extract(f.data, '$.currency') AS currency,
                 e.score AS search_score
-                FROM documents d LEFT JOIN vector_matches e ON e.id = d.id {match_where}
+                FROM documents d LEFT JOIN vector_matches e ON e.id = d.id
+                LEFT JOIN invoices f ON f.id = (SELECT min(id) FROM invoices WHERE document_id = d.id)
+                {match_where}
             )
         """
-        where = "WHERE status = ?" if status else ""
-        parameters += [status] if status else []
+        where = "WHERE status IN ('queued', 'processing')" if status == "active" else "WHERE status = ?" if status else ""
+        parameters += [status] if status and status != "active" else []
         with self.connect() as db:
             count = db.execute(base + f"SELECT count(*) FROM listed {where}", parameters).fetchone()[0]
             rows = db.execute(base + f"SELECT * FROM listed {where} ORDER BY search_score DESC, created DESC, id DESC LIMIT 25 OFFSET ?",
@@ -280,6 +307,9 @@ class Store:
                             equal = str(left).casefold() == str(right).casefold()
                         if not equal or left is None or right is None:
                             comparisons.append({"field": field, "this": left, "other": right})
+                    (left_key, left), (right_key, right) = item_summary(data["line_items"]), item_summary(target["line_items"])
+                    if left_key != right_key or left_key is None or left_key[1] is None:
+                        comparisons.append({"field": "line_items", "this": left, "other": right})
                     pair = {row["extension"], other["extension"]}
                     kind = "PDF–PDF" if pair == {".pdf"} else "PDF–spreadsheet" if ".pdf" in pair and pair & SPREADSHEETS else "Invoice match"
                     matches.append({"document_id": other["document_id"], "invoice_id": other["match_id"], "name": other["name"],
